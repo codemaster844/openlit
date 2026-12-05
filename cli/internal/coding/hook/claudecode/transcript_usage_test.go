@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,6 +89,48 @@ func TestTailTranscriptPricesOneHourCacheWrites(t *testing.T) {
 	}
 	if _, cost, _, _, _ := tailTranscript(path); cost < 7.999 || cost > 8.001 {
 		t.Fatalf("cost = %v, want 8.00 (1M 1h cache-write tokens at 2x $4 input)", cost)
+	}
+}
+
+// A session can change model part-way (/model, or opusplan running Opus for
+// planning and Sonnet for the rest). Each response is priced at the rate of
+// the model that served it, not the session's last model.
+func TestTailTranscriptPricesEachResponseAtItsModel(t *testing.T) {
+	opus := `{"type":"assistant","requestId":"req_1","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":0}}}`
+	sonnet := `{"type":"assistant","requestId":"req_2","message":{"id":"msg_2","model":"claude-sonnet-5-5","usage":{"input_tokens":1000000,"output_tokens":0}}}`
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(opus+"\n"+sonnet+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opusCost := pricing.Lookup("claude-opus-5-5").Cost(1_000_000, 0, 0, 0)
+	sonnetCost := pricing.Lookup("claude-sonnet-5-5").Cost(1_000_000, 0, 0, 0)
+	if opusCost == sonnetCost {
+		t.Fatalf("test needs two models with different input rates, both cost %v", opusCost)
+	}
+	model, cost, in, _, _ := tailTranscript(path)
+	if model != "claude-sonnet-5-5" || in != 2_000_000 {
+		t.Errorf("model=%q in=%d, want claude-sonnet-5-5 / 2000000", model, in)
+	}
+	if want := opusCost + sonnetCost; math.Abs(cost-want) > 1e-9 {
+		t.Errorf("cost = %v, want %v (1M input tokens on each model)", cost, want)
+	}
+}
+
+// Claude Code records an interrupted turn ("No response requested.") or a
+// failed request ("API Error: ...") as an assistant line with model
+// "<synthetic>" and zero usage. No request was billed for it, and a session
+// that ends on one must keep its model and cost.
+func TestTailTranscriptIgnoresSyntheticMessages(t *testing.T) {
+	real := `{"type":"assistant","requestId":"req_1","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":0}}}`
+	synthetic := `{"type":"assistant","isApiErrorMessage":true,"message":{"id":"7f6c1d2e-0b4a-4c59-9d1e-3a8b5c6d7e8f","model":"<synthetic>","content":[{"type":"text","text":"API Error: Connection error."}],"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}`
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(real+"\n"+synthetic+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	model, cost, in, _, _ := tailTranscript(path)
+	want := pricing.Lookup("claude-opus-5-5").Cost(1_000_000, 0, 0, 0)
+	if model != "claude-opus-5-5" || in != 1_000_000 || math.Abs(cost-want) > 1e-9 {
+		t.Errorf("model=%q in=%d cost=%v, want claude-opus-5-5 / 1000000 / %v", model, in, cost, want)
 	}
 }
 
