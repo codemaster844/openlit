@@ -958,10 +958,16 @@ func tailTranscript(path string) (model string, cost float64, inTokens, outToken
 	// Count every response once — the last line of a message wins, as
 	// in coalesceAssistants. Keep running totals plus a small usage record
 	// per response (to swap in a later line), not every decoded response.
-	type tally struct{ in, out, read, creation, creation1h int64 }
+	// Each response is priced at its own model's rate: a session can switch
+	// model (/model, opusplan), so the last model's rate doesn't fit all.
+	type tally struct {
+		in, out, read, creation, creation1h int64
+		cost                                float64
+	}
 	add := func(a, b tally, sign int64) tally {
 		return tally{a.in + sign*b.in, a.out + sign*b.out, a.read + sign*b.read,
-			a.creation + sign*b.creation, a.creation1h + sign*b.creation1h}
+			a.creation + sign*b.creation, a.creation1h + sign*b.creation1h,
+			a.cost + float64(sign)*b.cost}
 	}
 	byMessage := map[string]tally{}
 	var sum tally
@@ -975,6 +981,12 @@ func tailTranscript(path string) (model string, cost float64, inTokens, outToken
 		if err := json.Unmarshal(obj, &t); err != nil || t.Message.Usage == nil {
 			return
 		}
+		// Claude Code records an interrupted turn or a failed request as an
+		// assistant line with model "<synthetic>" and zero usage. No request
+		// was billed, and it must not become the session's model.
+		if t.Message.Model == syntheticModel {
+			return
+		}
 		u := *t.Message.Usage
 		// Anthropic transcript reports cache creation + cache read as
 		// separate counters; "fresh" input is the standard input_tokens.
@@ -986,6 +998,13 @@ func tailTranscript(path string) (model string, cost float64, inTokens, outToken
 			read:       u.CacheReadInputTokens,
 			creation:   u.CacheCreationInputTokens,
 			creation1h: u.CacheCreation.Ephemeral1hInputTokens,
+		}
+		rate := pricing.Lookup(t.Message.Model)
+		r.cost = rate.Cost(r.in, r.out, r.read, r.creation)
+		if r.creation1h > 0 && rate.CacheCreationPer1M > 0 {
+			// 1-hour cache writes bill at 2x base input, not the 5-minute
+			// write rate in the table; Claude Code uses them for long sessions.
+			r.cost += float64(r.creation1h) * (2*rate.InputPer1M - rate.CacheCreationPer1M) / 1_000_000.0
 		}
 		key := t.Message.ID
 		if key == "" {
@@ -1009,13 +1028,9 @@ func tailTranscript(path string) (model string, cost float64, inTokens, outToken
 	if err != nil || !seen {
 		return "", 0, 0, 0, 0
 	}
-	ti, to, cacheRead, cacheCreation, cacheCreation1h := sum.in, sum.out, sum.read, sum.creation, sum.creation1h
-	rate := pricing.Lookup(lastModel)
-	cost = rate.Cost(ti, to, cacheRead, cacheCreation)
-	if cacheCreation1h > 0 && rate.CacheCreationPer1M > 0 {
-		// 1-hour cache writes bill at 2x base input, not the 5-minute
-		// write rate in the table; Claude Code uses them for long sessions.
-		cost += float64(cacheCreation1h) * (2*rate.InputPer1M - rate.CacheCreationPer1M) / 1_000_000.0
-	}
-	return lastModel, cost, ti, to, ti + to
+	return lastModel, sum.cost, sum.in, sum.out, sum.in + sum.out
 }
+
+// syntheticModel is the model name Claude Code writes on assistant lines it
+// creates itself, such as "No response requested." and "API Error: ...".
+const syntheticModel = "<synthetic>"
